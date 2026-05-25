@@ -1,0 +1,384 @@
+#property strict
+#include <Trade/Trade.mqh>
+CTrade trade;
+
+#define EA_VERSION "JC_M1_SMA9_WMA14_HA_15sExit_TIMER_M5Filter_InternalHA_v10b_DEBUG"
+
+//================ INPUTS ================
+input double Lots = 1.0;
+input ulong  MagicNumber = 777;
+
+// Timeframes
+input ENUM_TIMEFRAMES EntryTF = PERIOD_M1;   // Entries on M1
+input ENUM_TIMEFRAMES ExitTF  = PERIOD_M1;   // Exits on M1 (HA flip + 15s)
+input ENUM_TIMEFRAMES TrendTF = PERIOD_M5;   // Trend filter on M5 (direction)
+
+// MA settings (match your chart)
+input int SMAlen = 9;    // GREEN = SMA9
+input int WMAlen = 14;   // PINK  = WMA14
+
+// Use CLOSED bars
+input bool UseCurrentMA = false; // false=shift1, true=shift0
+
+// Exit timing
+input int ExitDelaySeconds = 15;
+
+// Filters
+input int    ATRLen = 14;
+input double MinATRPoints = 5;
+input int    HardMaxSpreadPoints = 400;
+
+// Entry confirmations (looser so it trades)
+input double PriceConfirmBufferPts = 12.0;
+input double MinMADiffPts_M1 = 2.0;
+input double MinMADiffPts_M5 = 2.0;
+
+// Safety exit (optional)
+input bool UseTrendFlipExit = true;
+
+// Debug
+input bool PrintEachEntryBar = true;     // one line per new M1 bar
+input bool PrintExitEvents   = true;     // prints ARM/CANCEL/CLOSE
+input bool PrintInitLine     = true;
+
+//================ GLOBALS ================
+int smaEntryHandle = INVALID_HANDLE;
+int wmaEntryHandle = INVALID_HANDLE;
+int atrEntryHandle = INVALID_HANDLE;
+
+int smaTrendHandle = INVALID_HANDLE;
+int wmaTrendHandle = INVALID_HANDLE;
+
+datetime lastEntryBarOpen = 0;
+
+// Exit state
+bool     exitArmedHA = false;
+datetime exitArmHA   = 0;
+
+bool     exitArmedTrend = false;
+datetime exitArmTrend   = 0;
+
+//================ HELPERS ================
+double SpreadPoints(bool &ok)
+{
+   ok=false;
+   double bid=SymbolInfoDouble(_Symbol,SYMBOL_BID);
+   double ask=SymbolInfoDouble(_Symbol,SYMBOL_ASK);
+   if(bid<=0 || ask<=0) return 0.0;
+   ok=true;
+   double sp=(ask-bid)/_Point;
+   if(sp<0) sp=-sp;
+   return sp;
+}
+
+int MyPosDir()
+{
+   if(!PositionSelect(_Symbol)) return 0;
+   if((ulong)PositionGetInteger(POSITION_MAGIC)!=MagicNumber) return 0;
+
+   long t=PositionGetInteger(POSITION_TYPE);
+   if(t==POSITION_TYPE_BUY)  return 1;
+   if(t==POSITION_TYPE_SELL) return -1;
+   return 0;
+}
+
+bool CloseMyPos()
+{
+   if(!PositionSelect(_Symbol)) return false;
+   if((ulong)PositionGetInteger(POSITION_MAGIC)!=MagicNumber) return false;
+
+   trade.SetExpertMagicNumber(MagicNumber);
+   return trade.PositionClose(_Symbol);
+}
+
+//================ INTERNAL HEIKIN ASHI ================
+bool HeikinBull_Internal(const ENUM_TIMEFRAMES tf, const int shift, bool &bull)
+{
+   int need = shift + 20;
+   MqlRates r[];
+   int got = CopyRates(_Symbol, tf, 0, need, r);
+   if(got < need) return false;
+
+   int oldest = need - 1;
+
+   double haOpenPrev  = (r[oldest].open + r[oldest].close) / 2.0;
+   double haClosePrev = (r[oldest].open + r[oldest].high + r[oldest].low + r[oldest].close) / 4.0;
+
+   for(int i = oldest - 1; i >= 0; i--)
+   {
+      double haClose = (r[i].open + r[i].high + r[i].low + r[i].close) / 4.0;
+      double haOpen  = (haOpenPrev + haClosePrev) / 2.0;
+
+      haOpenPrev  = haOpen;
+      haClosePrev = haClose;
+
+      if(i == shift)
+      {
+         bull = (haClose > haOpen);
+         return true;
+      }
+   }
+   return false;
+}
+
+//================ TREND (direction only) ================
+bool TrendDir(int smaHandle, int wmaHandle, bool &bullish, double &diffPts, double &smaV, double &wmaV)
+{
+   int sh = UseCurrentMA ? 0 : 1;
+
+   double s[1], w[1];
+   if(CopyBuffer(smaHandle, 0, sh, 1, s) != 1) return false;
+   if(CopyBuffer(wmaHandle, 0, sh, 1, w) != 1) return false;
+
+   smaV = s[0];
+   wmaV = w[0];
+   bullish = (s[0] > w[0]);
+   diffPts = MathAbs(s[0]-w[0])/_Point;
+   return true;
+}
+
+//================ EXIT ================
+void CheckExit()
+{
+   int dir = MyPosDir();
+   if(dir == 0)
+   {
+      exitArmedHA = false;
+      exitArmedTrend = false;
+      return;
+   }
+
+   datetime now = TimeCurrent();
+
+   // HA flip against position (M1)
+   bool haBullNow=false;
+   if(HeikinBull_Internal(ExitTF, 0, haBullNow))
+   {
+      bool favorable = (dir==1 && haBullNow) || (dir==-1 && !haBullNow);
+      if(favorable)
+      {
+         if(exitArmedHA && PrintExitEvents) Print("[EXIT] CANCELED (HA back favorable)");
+         exitArmedHA = false;
+      }
+      else if(!exitArmedHA)
+      {
+         exitArmedHA = true;
+         exitArmHA = now;
+         if(PrintExitEvents) Print("[EXIT] ARMED (HA against)");
+      }
+   }
+
+   // Optional: trend flip safety based on M5 direction
+   if(UseTrendFlipExit)
+   {
+      bool m5Bull=false;
+      double d5=0,s5=0,w5=0;
+      if(TrendDir(smaTrendHandle, wmaTrendHandle, m5Bull, d5, s5, w5))
+      {
+         bool againstTrend = (dir==1 && !m5Bull) || (dir==-1 && m5Bull);
+         if(!againstTrend)
+         {
+            if(exitArmedTrend && PrintExitEvents) Print("[EXIT] CANCELED (trend back favorable)");
+            exitArmedTrend = false;
+         }
+         else if(!exitArmedTrend)
+         {
+            exitArmedTrend = true;
+            exitArmTrend = now;
+            if(PrintExitEvents) Print("[EXIT] ARMED (trend against)");
+         }
+      }
+   }
+
+   bool haDue    = exitArmedHA    && ((int)(now - exitArmHA)    >= ExitDelaySeconds);
+   bool trendDue = exitArmedTrend && ((int)(now - exitArmTrend) >= ExitDelaySeconds);
+
+   if(haDue || trendDue)
+   {
+      bool ok=false;
+      double sp=SpreadPoints(ok);
+      if(ok && sp > (double)HardMaxSpreadPoints)
+      {
+         if(PrintExitEvents) Print("[EXIT] BLOCKED (spread too wide) spPts=", sp);
+         return;
+      }
+
+      bool closed = CloseMyPos();
+      if(PrintExitEvents) Print(closed ? "[EXIT] CLOSED" : StringFormat("[EXIT] CLOSE_FAIL err=%d", GetLastError()));
+
+      exitArmedHA=false;
+      exitArmedTrend=false;
+   }
+}
+
+//================ ENTRY ================
+void CheckEntry()
+{
+   MqlRates b[3];
+   if(CopyRates(_Symbol, EntryTF, 0, 3, b) < 3) return;
+
+   datetime barOpen = b[0].time;
+   if(barOpen == lastEntryBarOpen) return;
+   lastEntryBarOpen = barOpen;
+
+   // If already in position, still print why no entry? (skip)
+   if(MyPosDir() != 0) return;
+
+   // Spread
+   bool ok=false;
+   double sp=SpreadPoints(ok);
+   if(!ok)
+   {
+      if(PrintEachEntryBar) Print("[ENTRY_CHECK] ", TimeToString(barOpen, TIME_DATE|TIME_MINUTES), " BLOCK NO_BIDASK");
+      return;
+   }
+   if(sp > (double)HardMaxSpreadPoints)
+   {
+      if(PrintEachEntryBar) Print("[ENTRY_CHECK] ", TimeToString(barOpen, TIME_DATE|TIME_MINUTES), " BLOCK SPREAD_HARD sp=", sp);
+      return;
+   }
+
+   // ATR (M1)
+   double a[1];
+   if(CopyBuffer(atrEntryHandle, 0, 0, 1, a) != 1)
+   {
+      if(PrintEachEntryBar) Print("[ENTRY_CHECK] ", TimeToString(barOpen, TIME_DATE|TIME_MINUTES), " BLOCK ATR_READ_FAIL");
+      return;
+   }
+   double atrPts = a[0] / _Point;
+   if(atrPts < MinATRPoints)
+   {
+      if(PrintEachEntryBar) Print("[ENTRY_CHECK] ", TimeToString(barOpen, TIME_DATE|TIME_MINUTES), " BLOCK ATR_TOO_LOW atrPts=", atrPts);
+      return;
+   }
+
+   // M1 direction
+   bool m1Bull=false;
+   double diff1=0,sma1=0,wma1=0;
+   if(!TrendDir(smaEntryHandle, wmaEntryHandle, m1Bull, diff1, sma1, wma1))
+   {
+      if(PrintEachEntryBar) Print("[ENTRY_CHECK] ", TimeToString(barOpen, TIME_DATE|TIME_MINUTES), " BLOCK M1_MA_READ_FAIL");
+      return;
+   }
+   if(diff1 < MinMADiffPts_M1)
+   {
+      if(PrintEachEntryBar) Print("[ENTRY_CHECK] ", TimeToString(barOpen, TIME_DATE|TIME_MINUTES),
+                                  " BLOCK M1_DIFF_TOO_SMALL diffPts=", diff1, " SMA=", sma1, " WMA=", wma1);
+      return;
+   }
+
+   // M5 filter direction
+   bool m5Bull=false;
+   double diff5=0,sma5=0,wma5=0;
+   if(!TrendDir(smaTrendHandle, wmaTrendHandle, m5Bull, diff5, sma5, wma5))
+   {
+      if(PrintEachEntryBar) Print("[ENTRY_CHECK] ", TimeToString(barOpen, TIME_DATE|TIME_MINUTES), " BLOCK M5_MA_READ_FAIL");
+      return;
+   }
+   if(diff5 < MinMADiffPts_M5)
+   {
+      if(PrintEachEntryBar) Print("[ENTRY_CHECK] ", TimeToString(barOpen, TIME_DATE|TIME_MINUTES),
+                                  " BLOCK M5_DIFF_TOO_SMALL diffPts=", diff5, " SMA=", sma5, " WMA=", wma5);
+      return;
+   }
+
+   // HA on last closed M1 candle
+   bool haBull=false;
+   if(!HeikinBull_Internal(EntryTF, 1, haBull))
+   {
+      if(PrintEachEntryBar) Print("[ENTRY_CHECK] ", TimeToString(barOpen, TIME_DATE|TIME_MINUTES), " BLOCK HA_READ_FAIL");
+      return;
+   }
+
+   // Price confirm vs WMA (M1)
+   double close1 = b[1].close;
+   double buf = PriceConfirmBufferPts; if(buf < 0) buf = 0;
+
+   bool priceAbove = (close1 > (wma1 - buf));
+   bool priceBelow = (close1 < (wma1 + buf));
+
+   bool buyOk  = m1Bull && m5Bull && haBull && priceAbove;
+   bool sellOk = (!m1Bull) && (!m5Bull) && (!haBull) && priceBelow;
+
+   if(PrintEachEntryBar)
+   {
+      Print(StringFormat("[ENTRY_CHECK] %s M1(SMA=%.2f WMA=%.2f diffPts=%.1f bull=%s) M5(SMA=%.2f WMA=%.2f diffPts=%.1f bull=%s) HA=%s close1=%.2f buf=%.1f priceAbove=%s priceBelow=%s buyOk=%s sellOk=%s atrPts=%.1f sp=%.1f",
+         TimeToString(barOpen, TIME_DATE|TIME_MINUTES),
+         sma1, wma1, diff1, m1Bull?"Y":"N",
+         sma5, wma5, diff5, m5Bull?"Y":"N",
+         haBull?"GREEN":"RED",
+         close1, buf,
+         priceAbove?"Y":"N",
+         priceBelow?"Y":"N",
+         buyOk?"Y":"N",
+         sellOk?"Y":"N",
+         atrPts, sp));
+   }
+
+   trade.SetExpertMagicNumber(MagicNumber);
+
+   if(buyOk)
+   {
+      bool sent = trade.Buy(Lots,_Symbol);
+      if(PrintEachEntryBar) Print(sent ? "[ENTRY] BUY" : StringFormat("[ENTRY] BUY_FAIL ret=%d %s", (int)trade.ResultRetcode(), trade.ResultRetcodeDescription()));
+      exitArmedHA=false;
+      exitArmedTrend=false;
+   }
+   else if(sellOk)
+   {
+      bool sent = trade.Sell(Lots,_Symbol);
+      if(PrintEachEntryBar) Print(sent ? "[ENTRY] SELL" : StringFormat("[ENTRY] SELL_FAIL ret=%d %s", (int)trade.ResultRetcode(), trade.ResultRetcodeDescription()));
+      exitArmedHA=false;
+      exitArmedTrend=false;
+   }
+}
+
+//================ INIT / DEINIT / EVENTS ================
+int OnInit()
+{
+   trade.SetExpertMagicNumber(MagicNumber);
+
+   smaEntryHandle = iMA(_Symbol, EntryTF, SMAlen, 0, MODE_SMA,  PRICE_CLOSE);
+   wmaEntryHandle = iMA(_Symbol, EntryTF, WMAlen, 0, MODE_LWMA, PRICE_CLOSE);
+   atrEntryHandle = iATR(_Symbol, EntryTF, ATRLen);
+
+   smaTrendHandle = iMA(_Symbol, TrendTF, SMAlen, 0, MODE_SMA,  PRICE_CLOSE);
+   wmaTrendHandle = iMA(_Symbol, TrendTF, WMAlen, 0, MODE_LWMA, PRICE_CLOSE);
+
+   if(smaEntryHandle==INVALID_HANDLE || wmaEntryHandle==INVALID_HANDLE || atrEntryHandle==INVALID_HANDLE ||
+      smaTrendHandle==INVALID_HANDLE || wmaTrendHandle==INVALID_HANDLE)
+   {
+      if(PrintInitLine) Print("INIT_FAILED err=", GetLastError());
+      return INIT_FAILED;
+   }
+
+   EventSetTimer(1);
+
+   if(PrintInitLine)
+      Print("EA LOADED ", EA_VERSION, " on ", _Symbol, " EntryTF=M1 TrendTF=M5 Exit=HA+15s shift=", (UseCurrentMA?"0":"1"));
+
+   return INIT_SUCCEEDED;
+}
+
+void OnDeinit(const int reason)
+{
+   EventKillTimer();
+
+   if(smaEntryHandle!=INVALID_HANDLE) IndicatorRelease(smaEntryHandle);
+   if(wmaEntryHandle!=INVALID_HANDLE) IndicatorRelease(wmaEntryHandle);
+   if(atrEntryHandle!=INVALID_HANDLE) IndicatorRelease(atrEntryHandle);
+
+   if(smaTrendHandle!=INVALID_HANDLE) IndicatorRelease(smaTrendHandle);
+   if(wmaTrendHandle!=INVALID_HANDLE) IndicatorRelease(wmaTrendHandle);
+}
+
+void OnTick()
+{
+   CheckEntry();
+   CheckExit();
+}
+
+void OnTimer()
+{
+   CheckExit();
+}
